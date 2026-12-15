@@ -25,9 +25,10 @@ $DisplayOffScript = Join-Path -Path $PSScriptRoot -ChildPath 'Turn-Off-Display.p
 $StateDirectory = Join-Path -Path $PSScriptRoot -ChildPath 'state'
 $LogDirectory = Join-Path -Path $PSScriptRoot -ChildPath 'logs'
 $PidFile = Join-Path -Path $StateDirectory -ChildPath 'InactivityMonitor.pid'
+$StatusFile = Join-Path -Path $StateDirectory -ChildPath 'InactivityMonitor.status.json'
 $LogFile = Join-Path -Path $LogDirectory -ChildPath 'InactivityMonitor.log'
 $MaxLogBytes = 1MB
-$DisplayTurnedOffForCurrentIdlePeriod = $false
+$DisplayOffState = $null
 $mutex = $null
 $ownsMutex = $false
 $CurrentProcessId = [System.Diagnostics.Process]::GetCurrentProcess().Id
@@ -91,6 +92,8 @@ namespace DisplayOffIdle
 {
     public static class NativeMethods
     {
+        public const uint ES_DISPLAY_REQUIRED = 0x00000002;
+
         [StructLayout(LayoutKind.Sequential)]
         private struct LASTINPUTINFO
         {
@@ -103,6 +106,9 @@ namespace DisplayOffIdle
 
         [DllImport("kernel32.dll")]
         private static extern uint GetTickCount();
+
+        [DllImport("kernel32.dll")]
+        public static extern uint SetThreadExecutionState(uint esFlags);
 
         public static uint GetIdleMilliseconds()
         {
@@ -128,6 +134,53 @@ function Get-IdleTimeSeconds {
     return [double]$idleMilliseconds / 1000.0
 }
 
+function Request-DisplayWake {
+    try {
+        # Reset the display idle timer once, after the user returns.
+        $previousState = [DisplayOffIdle.NativeMethods]::SetThreadExecutionState(
+            [DisplayOffIdle.NativeMethods]::ES_DISPLAY_REQUIRED
+        )
+        if ($previousState -eq 0) {
+            throw 'SetThreadExecutionState returned zero.'
+        }
+
+        Write-MonitorLog 'User activity detected after display-off attempt. Display wake requested.'
+    }
+    catch {
+        Write-MonitorLog "Display wake request failed after user activity: $($_.Exception.Message)" 'WARN'
+    }
+}
+
+function Set-MonitorStatus {
+    param(
+        [Parameter(Mandatory)][double]$IdleSeconds,
+        [Parameter(Mandatory)][string]$State
+    )
+
+    $remainingSeconds = [math]::Max(0, [int][math]::Ceiling($IdleTimeoutSeconds - $IdleSeconds))
+
+    $status = [ordered]@{
+        Timestamp = (Get-Date).ToString('o')
+        Pid = $CurrentProcessId
+        State = $State
+        IdleSeconds = [int][math]::Floor($IdleSeconds)
+        IdleTimeoutSeconds = $IdleTimeoutSeconds
+        RemainingSeconds = $remainingSeconds
+        DisplayTurnedOffForCurrentIdlePeriod = ($DisplayOffState -eq 'display-off-command-sent')
+    }
+
+    $tempFile = "$StatusFile.tmp"
+
+    try {
+        $status | ConvertTo-Json -Compress | Set-Content -LiteralPath $tempFile -Encoding utf8
+        Move-Item -LiteralPath $tempFile -Destination $StatusFile -Force
+    }
+    catch {
+        Remove-Item -LiteralPath $tempFile -Force -ErrorAction SilentlyContinue
+        Write-MonitorLog "Failed to update countdown status: $($_.Exception.Message)" 'WARN'
+    }
+}
+
 function Start-DisplayOffScript {
     Write-MonitorLog "Idle threshold reached ($IdleTimeoutSeconds seconds)."
     Write-MonitorLog "Calling display-off script: $DisplayOffScript"
@@ -138,10 +191,15 @@ function Start-DisplayOffScript {
 
         if ($exitCode -ne 0) {
             Write-MonitorLog "Display-off script exited with code $exitCode." 'ERROR'
+            return $false
         }
+
+        Write-MonitorLog "Display-off script exited with code 0."
+        return $true
     }
     catch {
         Write-MonitorLog "Display-off script failed: $($_.Exception.Message)" 'ERROR'
+        return $false
     }
 }
 
@@ -165,23 +223,32 @@ try {
 
     Set-Content -LiteralPath $PidFile -Value $CurrentProcessId -Encoding ascii
     Write-MonitorLog "Monitor started. PID=$CurrentProcessId, idle timeout=$IdleTimeoutSeconds seconds, poll interval=$PollIntervalSeconds seconds."
+    Set-MonitorStatus -IdleSeconds 0 -State 'counting'
 
     while ($true) {
         $idleSeconds = Get-IdleTimeSeconds
 
         if ($idleSeconds -ge $IdleTimeoutSeconds) {
-            if (-not $DisplayTurnedOffForCurrentIdlePeriod) {
-                Start-DisplayOffScript
-
-                # GetLastInputInfo may keep reporting the same idle period after
-                # monitor power-off. This flag prevents repeated calls until real
-                # user input resets the idle timer.
-                $DisplayTurnedOffForCurrentIdlePeriod = $true
+            if ($null -eq $DisplayOffState) {
+                Set-MonitorStatus -IdleSeconds $idleSeconds -State 'turning-display-off'
+                # A failed broadcast may still have reached some windows. Wait
+                # for input before sending any more display-off requests.
+                $DisplayOffState = if (Start-DisplayOffScript) {
+                    'display-off-command-sent'
+                }
+                else {
+                    'display-off-command-failed'
+                }
             }
+            Set-MonitorStatus -IdleSeconds $idleSeconds -State $DisplayOffState
         }
-        elseif ($DisplayTurnedOffForCurrentIdlePeriod) {
-            Write-MonitorLog "User activity detected after display-off. Idle timer reset."
-            $DisplayTurnedOffForCurrentIdlePeriod = $false
+        else {
+            if ($null -ne $DisplayOffState) {
+                Request-DisplayWake
+                $DisplayOffState = $null
+            }
+
+            Set-MonitorStatus -IdleSeconds $idleSeconds -State 'counting'
         }
 
         Start-Sleep -Seconds $PollIntervalSeconds
@@ -199,6 +266,10 @@ finally {
         if ($pidText -and ($pidText.Trim() -eq [string]$CurrentProcessId)) {
             Remove-Item -LiteralPath $PidFile -Force -ErrorAction SilentlyContinue
         }
+    }
+
+    if (Test-Path -LiteralPath $StatusFile) {
+        Remove-Item -LiteralPath $StatusFile -Force -ErrorAction SilentlyContinue
     }
 
     if ($ownsMutex -and $null -ne $mutex) {

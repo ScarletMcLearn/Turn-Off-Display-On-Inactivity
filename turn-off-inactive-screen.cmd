@@ -27,7 +27,14 @@ goto help
 :on
 call "%SCRIPT_DIR%Start-Inactivity-Monitor.cmd"
 echo Inactivity monitor started.
-exit /b 0
+echo Showing inactivity countdown. Press Ctrl+C to stop watching; monitor keeps running.
+where pwsh.exe >nul 2>nul
+if errorlevel 1 (
+    powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%SCRIPT_DIR%Show-Inactivity-Countdown.ps1" -Watch
+) else (
+    pwsh.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%SCRIPT_DIR%Show-Inactivity-Countdown.ps1" -Watch
+)
+exit /b %errorlevel%
 
 :off
 where pwsh.exe >nul 2>nul
@@ -48,14 +55,13 @@ if not exist "%PID_FILE%" (
     echo Inactivity monitor stopped.
     exit /b 0
 )
-set /p MONITOR_PID=<"%PID_FILE%"
-tasklist /fi "PID eq %MONITOR_PID%" | findstr /r /c:"^[pP][wW][sS][hH]\.exe" /c:"^[pP][oO][wW][eE][rR][sS][hH][eE][lL][lL]\.exe" >nul
+where pwsh.exe >nul 2>nul
 if errorlevel 1 (
-    echo Inactivity monitor stopped. Stale PID file: %MONITOR_PID%
+    powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%SCRIPT_DIR%Show-Inactivity-Countdown.ps1"
 ) else (
-    echo Inactivity monitor running. PID: %MONITOR_PID%
+    pwsh.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%SCRIPT_DIR%Show-Inactivity-Countdown.ps1"
 )
-exit /b 0
+exit /b %errorlevel%
 
 :help
 echo Usage:

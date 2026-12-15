@@ -2,27 +2,32 @@
 
 Windows 11 utilities that turn off connected displays without locking the PC, sleeping, hibernating, signing out, starting the screen saver, or stopping applications.
 
+For AI-agent setup, configuration, verification, and troubleshooting, see [AGENTS.md](AGENTS.md).
+
 ## Files
 
 - `Turn-Off-Display.ps1` - one-shot PowerShell script that requests monitor power off through native Windows APIs.
 - `Turn-Off-Display.cmd` - silent launcher for the one-shot display-off script.
 - `Monitor-Inactivity.ps1` - continuous inactivity monitor. Default timeout: 60 seconds.
 - `Start-Inactivity-Monitor.cmd` - starts the inactivity monitor hidden. Uses PowerShell 7 when available, otherwise Windows PowerShell.
+- `Clear-Stale-Inactivity-State.ps1` - removes stale PID/countdown files before monitor start.
+- `Show-Inactivity-Countdown.ps1` - shows the current countdown from the monitor state file.
 - `Stop-Inactivity-Monitor.ps1` - stops only this project's inactivity monitor.
 - `Install-Inactivity-Monitor-Startup.ps1` - optional current-user Scheduled Task installer.
 - `Uninstall-Inactivity-Monitor-Startup.ps1` - removes only the Scheduled Task created by this project.
+- `Install-Inactivity-Screen-Command.ps1` - adds this folder to current user's `PATH` so the wrapper works from any PowerShell or Command Prompt.
 - `turn-off-inactive-screen.cmd` - small command wrapper for `on`, `off`, `now`, and `status`.
 
 ## How Display Off Works
 
-`Turn-Off-Display.ps1` calls built-in `user32.dll` `SendMessage` with:
+`Turn-Off-Display.ps1` calls built-in `user32.dll` `SendMessageTimeout` with:
 
 - `HWND_BROADCAST`
 - `WM_SYSCOMMAND`
 - `SC_MONITORPOWER`
 - `lParam = 2`
 
-`lParam = 2` requests monitor power off. Windows treats this as a display-power request, not a session lock or system power-state change.
+`lParam = 2` requests monitor power off. Windows treats this as a display-power request, not a session lock or system power-state change. A short timeout prevents one hung window from blocking the inactivity monitor.
 
 The script does not call:
 
@@ -46,17 +51,15 @@ The monitor polls once per second by default. It does not log polling cycles and
 State rule:
 
 ```text
-If idle time is at least 60 seconds
-    and display-off has not run in this idle period:
-        call Turn-Off-Display.ps1
-        mark display-off complete for this idle period
+If idle time reaches 60 seconds:
+    request display-off once per idle period
 
-If real user input is detected:
-    clear that mark
-    start counting toward the next idle timeout
+When input returns after a display-off attempt:
+    request display wake once
+    restart the idle countdown
 ```
 
-This means a five-minute idle period calls `Turn-Off-Display.ps1` once, not every second.
+The wake request uses Windows' display idle timer and is logged in `logs\InactivityMonitor.log`.
 
 ## Change Timeout
 
@@ -110,16 +113,45 @@ The monitor starts hidden and keeps running in the background. It writes importa
 logs\InactivityMonitor.log
 ```
 
-Small wrapper command from this folder:
+It also writes current countdown state to:
 
-```cmd
+```text
+state\InactivityMonitor.status.json
+```
+
+Small wrapper command from this folder (PowerShell requires `./` for commands in current directory):
+
+```powershell
+.\turn-off-inactive-screen.cmd on
+.\turn-off-inactive-screen.cmd off
+.\turn-off-inactive-screen.cmd now
+.\turn-off-inactive-screen.cmd status
+```
+
+The same wrapper also accepts `-on`, `-off`, `-now`, and `-status`.
+
+`turn-off-inactive-screen on` starts the hidden monitor, then shows a live countdown in the current console. Press `Ctrl+C` to stop watching; the background monitor keeps running.
+
+`turn-off-inactive-screen status` shows whether the monitor is running and how many seconds remain before display-off.
+
+## Install Global Command
+
+To run the wrapper by name from any PowerShell or Command Prompt, install its folder in your current-user `PATH`:
+
+```powershell
+pwsh -NoLogo -NoProfile -ExecutionPolicy Bypass -File .\Install-Inactivity-Screen-Command.ps1
+```
+
+Open a new terminal afterwards, then use:
+
+```powershell
 turn-off-inactive-screen on
 turn-off-inactive-screen off
 turn-off-inactive-screen now
 turn-off-inactive-screen status
 ```
 
-The same wrapper also accepts `-on`, `-off`, `-now`, and `-status`.
+The installer is idempotent and changes only current-user `PATH`; no administrator permission is required.
 
 ## Stop Monitor
 

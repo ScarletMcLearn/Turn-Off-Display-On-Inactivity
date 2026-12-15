@@ -4,7 +4,7 @@ Turns off connected displays without locking, sleeping, hibernating, signing out
 starting the screen saver, or stopping running applications.
 
 Uses the native Windows monitor-power message:
-  SendMessage(HWND_BROADCAST, WM_SYSCOMMAND, SC_MONITORPOWER, 2)
+  SendMessageTimeout(HWND_BROADCAST, WM_SYSCOMMAND, SC_MONITORPOWER, 2)
 
 The script exits immediately after Windows receives the request. Normal keyboard
 or mouse input wakes the displays again.
@@ -36,13 +36,18 @@ namespace DisplayPower
         // SC_MONITORPOWER lParam values:
         // -1 = on, 1 = low power, 2 = off
         public static readonly IntPtr MONITOR_POWER_OFF = new IntPtr(2);
+        public const uint SMTO_ABORTIFHUNG = 0x0002;
+        public const uint DISPLAY_OFF_TIMEOUT_MS = 2000;
 
         [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Auto)]
-        public static extern IntPtr SendMessage(
+        public static extern IntPtr SendMessageTimeout(
             IntPtr hWnd,
             int Msg,
             IntPtr wParam,
-            IntPtr lParam
+            IntPtr lParam,
+            uint fuFlags,
+            uint uTimeout,
+            out IntPtr lpdwResult
         );
     }
 }
@@ -53,14 +58,24 @@ function Invoke-TurnDisplayOff {
     Add-DisplayPowerNativeType
 
     # Broadcast the monitor-power system command to all top-level windows.
+    # Timeout prevents one hung window from blocking the monitor forever.
     # This requests display power off only. It is not LockWorkStation, sleep,
     # hibernate, shutdown, sign-out, or screen-saver activation.
-    [void][DisplayPower.NativeMethods]::SendMessage(
+    $result = [IntPtr]::Zero
+    $sendResult = [DisplayPower.NativeMethods]::SendMessageTimeout(
         [DisplayPower.NativeMethods]::HWND_BROADCAST,
         [DisplayPower.NativeMethods]::WM_SYSCOMMAND,
         [DisplayPower.NativeMethods]::SC_MONITORPOWER,
-        [DisplayPower.NativeMethods]::MONITOR_POWER_OFF
+        [DisplayPower.NativeMethods]::MONITOR_POWER_OFF,
+        [DisplayPower.NativeMethods]::SMTO_ABORTIFHUNG,
+        [DisplayPower.NativeMethods]::DISPLAY_OFF_TIMEOUT_MS,
+        [ref]$result
     )
+
+    if ($sendResult -eq [IntPtr]::Zero) {
+        $errorCode = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
+        throw "SendMessageTimeout failed or timed out. Win32Error=$errorCode"
+    }
 }
 
 try {
