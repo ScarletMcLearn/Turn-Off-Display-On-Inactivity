@@ -42,24 +42,11 @@ After the request is sent, `Turn-Off-Display.ps1` exits. Normal user input, such
 
 ## How Inactivity Is Measured
 
-`Monitor-Inactivity.ps1` uses `GetLastInputInfo` from `user32.dll`. Windows reports the tick count of the last real keyboard or mouse input. The script compares that value with the current Windows tick count and calculates idle seconds.
+Keep `InputWindow.cs` beside `Monitor-Inactivity.ps1`. PowerShell compiles this helper at startup. The 60-second countdown starts when the listener starts. It resets on raw keyboard events, mouse buttons, wheel input, or sustained pointer movement. Movement requires at least two nonzero reports within a 250 ms sampling window and net motion on either axis of at least eight relative counts or 64 absolute units. A tiny nudge may wake Windows briefly without resetting the countdown. No key values or pointer locations are logged.
 
-Tick-count rollover is handled with unsigned 32-bit subtraction, matching the native Windows `DWORD` timing model used by `GetLastInputInfo`.
+The monitor checks once a second. If Windows reports the display back on or dim for three seconds without qualifying input, the monitor retries display-off. Attempts are at least ten seconds apart during continuous inactivity. Normal input resets the countdown and requests a wake.
 
-The monitor polls once per second by default. It does not log polling cycles and does not busy loop.
-
-State rule:
-
-```text
-If idle time reaches 60 seconds:
-    request display-off once per idle period
-
-When input returns after a display-off attempt:
-    request display wake once
-    restart the idle countdown
-```
-
-The wake request uses Windows' display idle timer and is logged in `logs\InactivityMonitor.log`.
+If the listener fails, the log records a warning and the monitor falls back to Windows session idle time (`GetLastInputInfo`). In that mode, software-generated input can reset the timer and only failed requests are retried.
 
 ## Change Timeout
 

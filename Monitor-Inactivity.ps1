@@ -128,8 +128,29 @@ namespace DisplayOffIdle
 '@
 }
 
+function Start-InputListener {
+    $references = @('System.Windows.Forms.dll')
+    if ($PSVersionTable.PSEdition -eq 'Core') {
+        $references += 'System.Threading.dll', 'System.Threading.Thread.dll',
+            'System.ComponentModel.Primitives.dll', 'Microsoft.Win32.Primitives.dll'
+        if (Test-Path (Join-Path $PSHOME 'System.Windows.Forms.Primitives.dll')) {
+            $references += 'System.Windows.Forms.Primitives.dll'
+        }
+    }
+    Add-Type -Path (Join-Path $PSScriptRoot 'InputWindow.cs') -ReferencedAssemblies $references
+    $listener = [DisplayOffIdle.InputWindow]::new()
+    $listener.Start()
+    return $listener
+}
+
 function Get-IdleTimeSeconds {
-    Add-IdleNativeType
+    if ($null -ne $script:listener) {
+        try { return $script:listener.GetIdleSeconds() }
+        catch {
+            Write-MonitorLog "Input listener stopped. Using session idle time. $_" 'WARN'
+            $script:listener = $null
+        }
+    }
     $idleMilliseconds = [DisplayOffIdle.NativeMethods]::GetIdleMilliseconds()
     return [double]$idleMilliseconds / 1000.0
 }
@@ -225,26 +246,54 @@ try {
     Write-MonitorLog "Monitor started. PID=$CurrentProcessId, idle timeout=$IdleTimeoutSeconds seconds, poll interval=$PollIntervalSeconds seconds."
     Set-MonitorStatus -IdleSeconds 0 -State 'counting'
 
+    Add-IdleNativeType
+    $listener = $null
+    try {
+        $listener = Start-InputListener
+        Write-MonitorLog 'Monitoring raw keyboard/mouse activity and session display state.'
+    }
+    catch {
+        Write-MonitorLog "Using session idle time. Input listener unavailable: $_" 'WARN'
+    }
+    $sinceAttempt = [Diagnostics.Stopwatch]::new()
+    $awakeSince = [Diagnostics.Stopwatch]::new()
     while ($true) {
         $idleSeconds = Get-IdleTimeSeconds
 
+        if ($null -ne $listener -and $listener.DisplayState -gt 0) {
+            $awakeSince.Start()
+        }
+        else {
+            $awakeSince.Reset()
+        }
+
         if ($idleSeconds -ge $IdleTimeoutSeconds) {
-            if ($null -eq $DisplayOffState) {
+            # Allow input to arrive after a wake. Never rebroadcast while known off.
+            $retry = $sinceAttempt.Elapsed.TotalSeconds -ge 10 -and (
+                $awakeSince.Elapsed.TotalSeconds -ge 3 -or
+                ($DisplayOffState -eq 'display-off-command-failed' -and
+                    ($null -eq $listener -or $listener.DisplayState -lt 0))
+            )
+            if ($null -eq $DisplayOffState -or $retry) {
+                if ($null -ne $DisplayOffState) {
+                    Write-MonitorLog 'Still idle without confirmed display-off. Retrying.'
+                }
                 Set-MonitorStatus -IdleSeconds $idleSeconds -State 'turning-display-off'
-                # A failed broadcast may still have reached some windows. Wait
-                # for input before sending any more display-off requests.
+                if ((Get-IdleTimeSeconds) -lt $IdleTimeoutSeconds) { continue }
                 $DisplayOffState = if (Start-DisplayOffScript) {
                     'display-off-command-sent'
                 }
                 else {
                     'display-off-command-failed'
                 }
+                $sinceAttempt.Restart()
+                $awakeSince.Reset()
             }
             Set-MonitorStatus -IdleSeconds $idleSeconds -State $DisplayOffState
         }
         else {
             if ($null -ne $DisplayOffState) {
-                Request-DisplayWake
+                if ($null -ne $listener) { Request-DisplayWake }
                 $DisplayOffState = $null
             }
 

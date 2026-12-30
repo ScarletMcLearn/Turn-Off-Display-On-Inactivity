@@ -118,7 +118,7 @@ function Write-Countdown {
     }
 
     if ($status.State -eq 'display-off-command-failed') {
-        Write-Host 'Display-off command failed. Input resets the countdown for the next attempt.'
+        Write-Host 'Display-off command failed. Will retry if still idle and display is not known to be off.'
         Write-Host 'Check logs\InactivityMonitor.log.'
         return $true
     }
